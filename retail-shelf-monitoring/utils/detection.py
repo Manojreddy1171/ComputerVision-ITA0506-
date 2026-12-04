@@ -125,6 +125,47 @@ def compute_iou(b1: tuple, b2: tuple) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def compute_iomin(b1: tuple, b2: tuple) -> float:
+    """Compute intersection divided by the smaller box area (containment ratio)."""
+    x1, y1 = max(b1[0], b2[0]), max(b1[1], b2[1])
+    x2, y2 = min(b1[2], b2[2]), min(b1[3], b2[3])
+    inter = max(0, x2 - x1) * max(0, y2 - y1)
+    a1 = max(1, (b1[2] - b1[0]) * (b1[3] - b1[1]))
+    a2 = max(1, (b2[2] - b2[0]) * (b2[3] - b2[1]))
+    return inter / min(a1, a2)
+
+
+def _has_brand_color_presence(crop_bgr: np.ndarray, min_ratio: float = 0.22) -> bool:
+    """
+    Return True if the crop contains a meaningful proportion of signature
+    beverage brand colors (red, green, or blue), filtering out neutral empty
+    shelves, aisle floors, and shopping-cart background false positives.
+    """
+    if crop_bgr is None or crop_bgr.size == 0:
+        return False
+    hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    colored = (s > 40) & (v > 30)
+    red_px = np.sum(((h <= 14) | (h >= 165)) & colored)
+    green_px = np.sum((h >= 35) & (h <= 85) & colored)
+    blue_px = np.sum((h >= 90) & (h <= 140) & colored)
+    total = max(crop_bgr.shape[0] * crop_bgr.shape[1], 1)
+    return (max(red_px, green_px, blue_px) / total) >= min_ratio
+
+
+def _covered_fraction(box: tuple, kept_boxes: list[tuple]) -> float:
+    """Compute the fraction of `box` area already covered by the union of `kept_boxes`."""
+    bx1, by1, bx2, by2 = box
+    bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
+    mask = np.zeros((bh, bw), dtype=np.uint8)
+    for kx1, ky1, kx2, ky2 in kept_boxes:
+        ix1, iy1 = max(bx1, kx1) - bx1, max(by1, ky1) - by1
+        ix2, iy2 = min(bx2, kx2) - bx1, min(by2, ky2) - by1
+        if ix2 > ix1 and iy2 > iy1:
+            mask[iy1:iy2, ix1:ix2] = 1
+    return float(np.mean(mask))
+
+
 def refine_brand_by_color(crop_bgr: np.ndarray, predicted_class: str, class_names: dict) -> tuple[int, str]:
     """
     Module 3: Product Recognition Refinement via Computer Vision Color Analysis.
@@ -174,9 +215,9 @@ def refine_brand_by_color(crop_bgr: np.ndarray, predicted_class: str, class_name
 def run_detection(model: YOLO, img_bgr: np.ndarray, conf_threshold: float = 0.30) -> list[dict]:
     """
     Run YOLO inference on the BGR image.
-    Enforces class-agnostic NMS and post-processing IoU deduplication
-    to prevent duplicate detections on the same physical item.
-    Refines brand recognition using Computer Vision color analysis.
+    Applies geometric aspect-ratio/scale guards, brand-color background filtering,
+    enclosing-box suppression, class-agnostic NMS/union-coverage deduplication,
+    and HSV color-based brand refinement.
 
     Returns a list of detection dictionaries, each with:
         {
@@ -189,10 +230,15 @@ def run_detection(model: YOLO, img_bgr: np.ndarray, conf_threshold: float = 0.30
     if img_bgr is None:
         return []
 
+    img_h, img_w = img_bgr.shape[:2]
+    img_area = max(1, img_h * img_w)
+    names = getattr(model, "names", {0: "Coke", 1: "Pepsi", 2: "Sprite"})
+    is_custom = getattr(model, "_source", "custom") == "custom"
+
     results = model.predict(
         source=img_bgr,
         conf=conf_threshold,
-        iou=0.45,
+        iou=0.50,
         agnostic_nms=True,
         verbose=False
     )
@@ -200,46 +246,93 @@ def run_detection(model: YOLO, img_bgr: np.ndarray, conf_threshold: float = 0.30
     raw_detections = []
     if results and len(results) > 0 and results[0].boxes is not None:
         boxes = results[0].boxes
-        names = model.names  # dict {id: name}
         for box in boxes:
             class_id = int(box.cls[0])
             confidence = float(box.conf[0])
-            coords = box.xyxy[0].tolist()
-            x1, y1, x2, y2 = map(int, coords)
+            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+            bw, bh = x2 - x1, y2 - y1
+            if bw <= 0 or bh <= 0:
+                continue
+
+            area = bw * bh
+            aspect_ratio = bh / bw
+            # Reject wide horizontal shelf-bar spans and tall multi-tier spans
+            if aspect_ratio < 1.05 or aspect_ratio > 5.0:
+                continue
+            # Reject oversized full-shelf / background regions (>15% of frame)
+            if (area / img_area) > 0.15:
+                continue
+
+            if is_custom:
+                crop_full = img_bgr[max(0, y1):min(img_h, y2), max(0, x1):min(img_w, x2)]
+                if not _has_brand_color_presence(crop_full, min_ratio=0.22):
+                    continue
+
             raw_detections.append({
                 "class_id"   : class_id,
                 "class_name" : names.get(class_id, f"Class {class_id}"),
                 "confidence" : round(confidence, 4),
                 "bbox"       : (x1, y1, x2, y2),
+                "_area"      : area,
             })
 
-    # Sort descending by confidence
-    raw_detections.sort(key=lambda d: d["confidence"], reverse=True)
+    # Suppress multi-item enclosing boxes that span over smaller individual detections
+    suppressed_indices = set()
+    for i, det_i in enumerate(raw_detections):
+        for j, det_j in enumerate(raw_detections):
+            if i == j:
+                continue
+            if (
+                compute_iomin(det_i["bbox"], det_j["bbox"]) > 0.55
+                and det_i["_area"] > det_j["_area"] * 1.65
+            ):
+                suppressed_indices.add(i)
+                break
 
-    # Class-agnostic IoU deduplication: suppresses overlapping boxes on the same bottle
+    candidates = [
+        det for idx, det in enumerate(raw_detections) if idx not in suppressed_indices
+    ]
+
+    # Sort descending by confidence for NMS and union-coverage deduplication
+    candidates.sort(key=lambda d: d["confidence"], reverse=True)
+
     deduped = []
-    for det in raw_detections:
-        if any(compute_iou(det["bbox"], kept["bbox"]) > 0.40 for kept in deduped):
+    for det in candidates:
+        kept_boxes = [k["bbox"] for k in deduped]
+        if any(
+            compute_iou(det["bbox"], kb) > 0.40 or compute_iomin(det["bbox"], kb) > 0.65
+            for kb in kept_boxes
+        ):
+            continue
+        if kept_boxes and _covered_fraction(det["bbox"], kept_boxes) > 0.50:
             continue
         deduped.append(det)
 
+    # Remove remaining oversized scale outliers when enough single items are present
+    if len(deduped) >= 4:
+        median_area = float(np.median([d["_area"] for d in deduped]))
+        deduped = [d for d in deduped if d["_area"] <= median_area * 3.0]
+
     # Brand recognition refinement via Computer Vision color verification
     detections = []
-    names = getattr(model, "names", {0: "Coke", 1: "Pepsi", 2: "Sprite"})
-    img_h, img_w = img_bgr.shape[:2]
     for det in deduped:
         x1, y1, x2, y2 = det["bbox"]
-        # Inset crop by 10% to analyze inner product body
-        pw = int((x2 - x1) * 0.10)
-        ph = int((y2 - y1) * 0.10)
-        cy1, cy2 = max(0, y1 + ph), min(img_h, y2 - ph)
-        cx1, cx2 = max(0, x1 + pw), min(img_w, x2 - pw)
-        crop = img_bgr[cy1:cy2, cx1:cx2]
+        if is_custom:
+            pw = int((x2 - x1) * 0.10)
+            ph = int((y2 - y1) * 0.10)
+            cy1, cy2 = max(0, y1 + ph), min(img_h, y2 - ph)
+            cx1, cx2 = max(0, x1 + pw), min(img_w, x2 - pw)
+            crop = img_bgr[cy1:cy2, cx1:cx2]
+            cid, cname = refine_brand_by_color(crop, det["class_name"], names)
+            det["class_id"] = cid
+            det["class_name"] = cname
 
-        cid, cname = refine_brand_by_color(crop, det["class_name"], names)
-        det["class_id"] = cid
-        det["class_name"] = cname
-        detections.append(det)
+        detections.append({
+            "class_id"   : det["class_id"],
+            "class_name" : det["class_name"],
+            "confidence" : det["confidence"],
+            "bbox"       : det["bbox"],
+        })
 
     return detections
 
