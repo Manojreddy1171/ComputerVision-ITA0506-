@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Environment & Local DB / Runtime Artifacts
+.env
+storage/retailvision.db
+storage/retailvision.db-*
+storage/uploads/*
+!storage/uploads/.gitkeep
+storage/annotated/*
+!storage/annotated/.gitkeep
+storage/reports/*
+!storage/reports/.gitkeep
+
+# OS / IDE / Build caches
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.cache
+frontend/tsconfig.tsbuildinfo
+models/yolov8s-worldv2.pt
